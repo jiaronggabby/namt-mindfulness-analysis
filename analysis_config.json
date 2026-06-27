@@ -1,0 +1,74 @@
+{
+  "input_file": "data/NAMT_submission_workbook.xlsx",
+  "clean_sheet": "Clean_78",
+  "variable_dictionary_sheet": "Variable_dictionary",
+  "record_id_col": "record_id",
+  "group_col": "3group",
+  "group_label_col": "Group",
+  "outcome_m1_col": "M1",
+  "outcome_m2_col": "M2",
+  "missing_code": 999,
+  "cases": {
+    "M1G1": {
+      "group_codes": [1],
+      "outcome": "M1",
+      "expected_n": 36,
+      "outcome_source_sheet": "Case_M1G1",
+      "display_name": "M1G1"
+    },
+    "M1G2": {
+      "group_codes": [2],
+      "outcome": "M1",
+      "expected_n": 22,
+      "outcome_source_sheet": "Case_M1G2",
+      "display_name": "M1G2"
+    },
+    "M2G1": {
+      "group_codes": [1],
+      "outcome": "M2",
+      "expected_n": 36,
+      "outcome_source_sheet": "Case_M2G1",
+      "display_name": "M2G1"
+    },
+    "M2G23": {
+      "group_codes": [2, 3],
+      "outcome": "M2",
+      "expected_n": 42,
+      "outcome_source_sheet": "Case_M2G23",
+      "display_name": "M2G2&3"
+    }
+  },
+  "pearson_top_k": 50,
+  "xgboost_top_k": 50,
+  "xgboost_missing_strategy": "native",
+  "xgboost_params": {
+    "objective": "reg:squarederror",
+    "n_estimators": 300,
+    "max_depth": 3,
+    "learning_rate": 0.05,
+    "subsample": 0.8,
+    "colsample_bytree": 0.8,
+    "reg_alpha": 0.0,
+    "reg_lambda": 1.0,
+    "random_state": 42
+  },
+  "mice_num_datasets": 5,
+  "mice_iterations": 10,
+  "mice_pmm_k": 5,
+  "mice_random_state": 42,
+  "elastic_net_l1_ratio": 0.5,
+  "elastic_net_target_nonzero": 20,
+  "elastic_net_penalty_grid": {
+    "alpha_min": 0.0001,
+    "alpha_max": 1.0,
+    "n_steps": 200,
+    "scale": "log"
+  },
+  "elastic_net_nonzero_threshold": 1e-10,
+  "redundancy_threshold_abs_r": 0.85,
+  "top20_strategy": "average_standardized_coefficients_across_5_imputations",
+  "top15_strategy": "remove_redundant_by_abs_r_then_take_first_15",
+  "figure_dpi": 300,
+  "font_family": "Arial",
+  "random_state": 42
+}

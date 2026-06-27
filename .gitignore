@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+env/
+
+# Data and generated outputs
+data/*
+!data/README.md
+corrected_data/
+output/
+outputs/
+*.xlsx
+*.xls
+*.csv
+*.docx
+*.pptx
+*.zip
+*.png
+*.pdf
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Secrets and environment files
+.env
+.env.*
