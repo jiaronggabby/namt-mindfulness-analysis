@@ -222,6 +222,8 @@ def reset_output_dirs() -> None:
         "NAMT_supplement_tables.xlsx",
         "NAMT_analysis_report.md",
         "union_sets.xlsx",
+        "outcome_source_audit.csv",
+        "screening_input_audit.csv",
     ]
     for pattern in patterns:
         for path in OUTPUT_DIR.glob(pattern):
@@ -267,7 +269,104 @@ def recode_missing(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     return clean, report.reset_index(drop=True)
 
 
-def attach_outcomes(clean_df: pd.DataFrame) -> pd.DataFrame:
+def _value_key(value: object) -> object:
+    """Create a stable comparison key while treating missing values as equal."""
+    if pd.isna(value):
+        return "<NA>"
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return round(float(value), 12)
+    return str(value).strip()
+
+
+def _row_keys(frame: pd.DataFrame, columns: list[str]) -> pd.Series:
+    return frame[columns].apply(lambda row: tuple(_value_key(value) for value in row), axis=1)
+
+
+def _align_outcome_source(
+    clean_df: pd.DataFrame,
+    case_name: str,
+    outcome_col: str,
+    calculated: pd.Series,
+) -> tuple[pd.Series, pd.DataFrame]:
+    """Align stored case outcomes to participants, even when source sheets lack IDs."""
+    case_cfg = CONFIG["cases"][case_name]
+    target = clean_df.loc[clean_df[GROUP_COL].isin(case_cfg["group_codes"])].copy()
+    source = read_workbook_sheet(case_cfg["outcome_source_sheet"]).copy()
+    if outcome_col not in source.columns:
+        raise ValueError(f"{case_name}: source sheet lacks outcome column {outcome_col}")
+    if len(source) != len(target):
+        raise ValueError(f"{case_name}: source n={len(source)} does not match target n={len(target)}")
+
+    target = target.reset_index().rename(columns={"index": "clean_index"})
+    if RECORD_ID_COL in source.columns:
+        if source[RECORD_ID_COL].duplicated().any():
+            raise ValueError(f"{case_name}: duplicate record_id values in outcome source")
+        if target[RECORD_ID_COL].duplicated().any():
+            raise ValueError(f"{case_name}: duplicate record_id values in clean data")
+        target_ids = set(target[RECORD_ID_COL].astype(str))
+        source_ids = set(source[RECORD_ID_COL].astype(str))
+        if target_ids != source_ids:
+            raise ValueError(f"{case_name}: outcome source IDs do not match the clean-data IDs")
+        source_by_id = source.set_index(source[RECORD_ID_COL].astype(str))[outcome_col]
+        target[outcome_col + "_source"] = target[RECORD_ID_COL].astype(str).map(source_by_id)
+        alignment_method = "record_id"
+    else:
+        shared = [
+            column
+            for column in source.columns
+            if column in target.columns and column not in {RECORD_ID_COL, outcome_col}
+        ]
+        if not shared:
+            raise ValueError(f"{case_name}: no shared participant fields available for outcome alignment")
+        source_values = source[shared].to_numpy(dtype=object)
+        target_values = target[shared].to_numpy(dtype=object)
+        matches = np.zeros((len(source_values), len(target_values)), dtype=int)
+        for source_index, source_row in enumerate(source_values):
+            for target_index, target_row in enumerate(target_values):
+                comparable = np.array(
+                    [not pd.isna(a) and not pd.isna(b) for a, b in zip(source_row, target_row)], dtype=bool
+                )
+                equal = np.array(
+                    [_value_key(a) == _value_key(b) for a, b in zip(source_row, target_row)], dtype=bool
+                )
+                matches[source_index, target_index] = int((comparable & equal).sum())
+        required_matches = max(1, min(20, len(shared) // 4))
+        selected_targets = []
+        for source_index in range(len(source_values)):
+            best_score = int(matches[source_index].max())
+            best_targets = np.flatnonzero(matches[source_index] == best_score).tolist()
+            if best_score < required_matches or len(best_targets) != 1:
+                raise ValueError(
+                    f"{case_name}: participant alignment is ambiguous or under-supported; "
+                    "add record_id to the source sheet"
+                )
+            selected_targets.append(best_targets[0])
+        if len(set(selected_targets)) != len(selected_targets):
+            raise ValueError(f"{case_name}: multiple source rows map to the same participant")
+        aligned_values = pd.Series(index=target.index, dtype=float)
+        for source_index, target_index in enumerate(selected_targets):
+            aligned_values.iloc[target_index] = source[outcome_col].iloc[source_index]
+        target[outcome_col + "_source"] = aligned_values.to_numpy()
+        alignment_method = "shared_fields_similarity"
+
+    if target[outcome_col + "_source"].isna().any():
+        raise ValueError(f"{case_name}: aligned outcome contains missing values")
+    audit = pd.DataFrame(
+        {
+            "case": case_name,
+            RECORD_ID_COL: target[RECORD_ID_COL].tolist(),
+            "outcome": outcome_col,
+            "calculated_outcome": calculated.loc[target["clean_index"]].to_numpy(dtype=float),
+            "source_outcome": target[outcome_col + "_source"].to_numpy(dtype=float),
+            "difference_source_minus_calculated": target[outcome_col + "_source"].to_numpy(dtype=float)
+            - calculated.loc[target["clean_index"]].to_numpy(dtype=float),
+            "alignment_method": alignment_method,
+        }
+    )
+    return target.set_index("clean_index")[outcome_col + "_source"], audit
+
+
+def attach_outcomes(clean_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     frame = clean_df.copy().reset_index(drop=True)
 
     frame[OUTCOME_M1_COL] = frame[
@@ -275,21 +374,14 @@ def attach_outcomes(clean_df: pd.DataFrame) -> pd.DataFrame:
     ].mean(axis=1)
     frame[OUTCOME_M2_COL] = frame[["Observe_Focus.Describe", "Transfer_Focus.Describe"]].mean(axis=1)
 
-    g1_idx = frame.index[frame[GROUP_COL] == 1].tolist()
-    g2_idx = frame.index[frame[GROUP_COL] == 2].tolist()
-    g23_idx = frame.index[frame[GROUP_COL].isin([2, 3])].tolist()
+    audit_frames = []
+    for case_name, outcome_col in (("M1G1", OUTCOME_M1_COL), ("M1G2", OUTCOME_M1_COL),
+                                   ("M2G1", OUTCOME_M2_COL), ("M2G23", OUTCOME_M2_COL)):
+        aligned, audit = _align_outcome_source(frame, case_name, outcome_col, frame[outcome_col])
+        frame.loc[aligned.index, outcome_col] = aligned.to_numpy()
+        audit_frames.append(audit)
 
-    case_m1g1 = read_workbook_sheet(CONFIG["cases"]["M1G1"]["outcome_source_sheet"])[OUTCOME_M1_COL].to_numpy()
-    case_m1g2 = read_workbook_sheet(CONFIG["cases"]["M1G2"]["outcome_source_sheet"])[OUTCOME_M1_COL].to_numpy()
-    case_m2g1 = read_workbook_sheet(CONFIG["cases"]["M2G1"]["outcome_source_sheet"])[OUTCOME_M2_COL].to_numpy()
-    case_m2g23 = read_workbook_sheet(CONFIG["cases"]["M2G23"]["outcome_source_sheet"])[OUTCOME_M2_COL].to_numpy()
-
-    frame.loc[g1_idx, OUTCOME_M1_COL] = case_m1g1
-    frame.loc[g2_idx, OUTCOME_M1_COL] = case_m1g2
-    frame.loc[g1_idx, OUTCOME_M2_COL] = case_m2g1
-    frame.loc[g23_idx, OUTCOME_M2_COL] = case_m2g23
-
-    return frame
+    return frame, pd.concat(audit_frames, ignore_index=True)
 
 
 def build_case_datasets(clean_df: pd.DataFrame, baseline_variables: list[str]) -> dict[str, pd.DataFrame]:
@@ -340,10 +432,23 @@ def pearson_screen(case_df: pd.DataFrame, outcome_col: str) -> pd.DataFrame:
 
 def xgboost_screen(case_df: pd.DataFrame, outcome_col: str) -> pd.DataFrame:
     predictors = [col for col in case_df.columns if col not in {RECORD_ID_COL, GROUP_COL, GROUP_LABEL_COL, outcome_col}]
+    raw_numeric = {column: is_numeric_series(case_df[column]) for column in predictors}
     x = case_df[predictors].apply(pd.to_numeric, errors="coerce")
     y = pd.to_numeric(case_df[outcome_col], errors="coerce").to_numpy(dtype=float)
 
-    numeric_columns = [column for column in x.columns if is_numeric_series(x[column])]
+    audit = pd.DataFrame(
+        {
+            "case": case_df.attrs.get("case_name", "unknown"),
+            "outcome": outcome_col,
+            "variable": predictors,
+            "raw_numeric": [raw_numeric[column] for column in predictors],
+            "coerced_nan_count": [int(x[column].isna().sum()) for column in predictors],
+            "all_missing_after_coercion": [bool(x[column].isna().all()) for column in predictors],
+            "zero_variance_after_coercion": [bool(x[column].nunique(dropna=True) <= 1) for column in predictors],
+        }
+    )
+    audit.to_csv(OUTPUT_DIR / "screening_input_audit.csv", mode="a", header=not (OUTPUT_DIR / "screening_input_audit.csv").exists(), index=False)
+    numeric_columns = [column for column in predictors if raw_numeric[column]]
     dropped_columns = sorted(set(predictors) - set(numeric_columns))
     if dropped_columns:
         (OUTPUT_DIR / "screening_drop_log.txt").write_text(
@@ -1034,8 +1139,8 @@ def build_cross_case_overlap(top20_tables: dict[str, pd.DataFrame]) -> pd.DataFr
         )
 
     overlap = pd.DataFrame(rows).sort_values(
-        by=["n_cases_appearing", "family_linked_substance_marker", "variable"],
-        ascending=[False, False, True],
+        by=["n_cases_appearing", "variable"],
+        ascending=[False, True],
     )
     overlap.to_csv(OUTPUT_DIR / "cross_case_overlap.csv", index=False)
     return overlap
@@ -1097,6 +1202,7 @@ def build_master_summary(
 
 def write_workbooks(
     clean_with_outcomes: pd.DataFrame,
+    outcome_audit_df: pd.DataFrame,
     baseline_variables: list[str],
     missing_report: pd.DataFrame,
     case_artifacts: dict[str, CaseArtifacts],
@@ -1111,6 +1217,7 @@ def write_workbooks(
     variable_df = pd.DataFrame({"Variable Name": baseline_variables})
     with pd.ExcelWriter(SUBMISSION_WORKBOOK, engine="openpyxl") as writer:
         clean_with_outcomes.to_excel(writer, sheet_name="Clean_78", index=False)
+        outcome_audit_df.to_excel(writer, sheet_name="Outcome_audit", index=False)
         variable_df.to_excel(writer, sheet_name="Variable_dictionary", index=False)
         missing_report.to_excel(writer, sheet_name="Missing_report", index=False)
 
@@ -1126,8 +1233,8 @@ def write_workbooks(
                 dataset.to_excel(writer, sheet_name=f"{case_name}_imp{idx}"[:31], index=False)
 
         for case_name in CASE_ORDER:
-            diff100 = pd.read_csv(CORRECTED_DATA_DIR / DIFFUSION_FILES[case_name]["100"])
-            diff500 = pd.read_csv(CORRECTED_DATA_DIR / DIFFUSION_FILES[case_name]["500"])
+            diff100 = load_diffusion_data(case_name, "100")
+            diff500 = load_diffusion_data(case_name, "500")
             diff100.to_excel(writer, sheet_name=f"Diff100_{case_name}"[:31], index=False)
             diff500.to_excel(writer, sheet_name=f"Diff500_{case_name}"[:31], index=False)
 
@@ -1211,6 +1318,8 @@ def build_case_artifacts(clean_df: pd.DataFrame, baseline_variables: list[str]) 
         union_df = build_union_table(pearson_df, xgb_df)
         union_variables = union_df["variable"].tolist()
         reduced_case = full_case[[RECORD_ID_COL, GROUP_COL, GROUP_LABEL_COL, *union_variables, outcome_col]].copy()
+        full_case.attrs["case_name"] = case_name
+        reduced_case.attrs["case_name"] = case_name
         imputed_datasets = impute_union_case(reduced_case.drop(columns=[RECORD_ID_COL, GROUP_COL, GROUP_LABEL_COL]), union_variables, outcome_col)
         top20_df, alpha_rows, _ = run_elastic_net_profile(case_name, imputed_datasets, outcome_col)
         top15_df = select_top15(top20_df, imputed_datasets)
@@ -1243,7 +1352,8 @@ def main() -> None:
 
     clean_df = read_workbook_sheet(CLEAN_SHEET)
     clean_df, missing_report = recode_missing(clean_df)
-    clean_df = attach_outcomes(clean_df)
+    clean_df, outcome_audit_df = attach_outcomes(clean_df)
+    outcome_audit_df.to_csv(OUTPUT_DIR / "outcome_source_audit.csv", index=False)
     clean_df.to_csv(OUTPUT_DIR / "Clean_78_analysis.csv", index=False)
     missing_report.to_csv(OUTPUT_DIR / "missing_report.csv", index=False)
 
@@ -1265,6 +1375,7 @@ def main() -> None:
 
     write_workbooks(
         clean_with_outcomes=clean_df,
+        outcome_audit_df=outcome_audit_df,
         baseline_variables=baseline_variables,
         missing_report=missing_report,
         case_artifacts=case_artifacts,
@@ -1283,3 +1394,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
